@@ -244,7 +244,7 @@ begin
       t || ' has RLS enabled and forced');
     perform pg_temp.assert(pg_get_userbyid((select relowner from pg_class where oid = t::regclass)) = current_user,
       t || ' is owned by the migration owner');
-    perform pg_temp.assert(not exists (select 1 from pg_class c, aclexplode(coalesce(c.relacl, '{}'::aclitem[])) a
+    perform pg_temp.assert(not exists (select 1 from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
                                         where c.oid = t::regclass and a.grantee <> c.relowner),
       t || ' has no table grants to any other role');
     perform pg_temp.assert(not exists (select 1 from pg_attribute a where a.attrelid = t::regclass and a.attacl is not null),
@@ -922,7 +922,7 @@ begin
     execute format('select count(*) from %s', t) into v_after;
     perform pg_temp.assert(v_after > 0, 'no row of ' || t || ' was removed by the role tests');
   end loop;
-  perform pg_temp.assert(not exists (select 1 from pg_class c, aclexplode(coalesce(c.relacl, '{}'::aclitem[])) a
+  perform pg_temp.assert(not exists (select 1 from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
                                       where c.oid = any (array(select unnest(pg_temp.m002_tables())::regclass::oid)) and a.grantee <> c.relowner),
     'temporary test grants were fully revoked');
   perform pg_temp.check_result('m002_rls_role_tests', 'PASS');
