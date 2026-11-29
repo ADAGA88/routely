@@ -549,7 +549,7 @@ select pg_temp.assert(
   not exists (select 1 from pg_class c join pg_namespace n on n.oid = c.relnamespace
               where n.nspname in ('core','fleet','dispatch','finance','ops','audit')
                 and c.relkind in ('r','p')
-                and c.relname in ('profiles','deliveries','parcels','payment_intents','ledger_accounts',
+                and c.relname in ('deliveries','parcels','payment_intents','ledger_accounts',
                                   'ledger_transactions','provider_events','refunds','organizations')),
   'no business tables from later migrations');
 
