@@ -153,8 +153,7 @@ begin
   execute format('set local role %I', p_role);
   begin
     if p_raw then
-      execute p_stmt;
-      v_res := 'OK';
+      execute p_stmt into v_res;
     else
       execute 'select (' || p_stmt || ')::text' into v_res;
     end if;
@@ -913,8 +912,8 @@ begin
         perform pg_temp.assert(v_seen::bigint = v_before, 'service_role (BYPASSRLS) sees the rows of ' || t || ' only because of the temporary grant');
       else
         perform pg_temp.assert(v_seen = '0', r || ' sees no rows of ' || t || ' despite a SELECT grant');
-        perform pg_temp.assert(pg_temp.call_as(null, r, format('with u as (update %s set %I = %I returning 1) select count(*) from u', t, c, c)) = '0', r || ' updates no row of ' || t);
-        perform pg_temp.assert(pg_temp.call_as(null, r, format('with d as (delete from %s returning 1) select count(*) from d', t)) = '0', r || ' deletes no row of ' || t);
+        perform pg_temp.assert(pg_temp.call_as(null, r, format('with u as (update %s set %I = %I returning 1) select count(*) from u', t, c, c), true) = '0', r || ' updates no row of ' || t);
+        perform pg_temp.assert(pg_temp.call_as(null, r, format('with d as (delete from %s returning 1) select count(*) from d', t), true) = '0', r || ' deletes no row of ' || t);
       end if;
     end loop;
   end loop;
