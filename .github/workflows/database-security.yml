@@ -1,0 +1,144 @@
+name: Database migration security
+
+on:
+  pull_request:
+    paths:
+      - "supabase/migrations/**"
+      - "supabase/tests/**"
+      - "supabase/config.toml"
+      - ".github/workflows/database-security.yml"
+  push:
+    paths:
+      - "supabase/migrations/**"
+      - "supabase/tests/**"
+      - "supabase/config.toml"
+      - ".github/workflows/database-security.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: database-security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-migrations:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SUPABASE_CLI_VERSION: "3.4.0"
+      # Local-only connection to the disposable stack started below. No secrets are used anywhere.
+      LOCAL_DB_URL: "postgresql://postgres:postgres@127.0.0.1:54322/postgres"
+    steps:
+      - name: Check out repository
+        # actions/checkout v4.3.1 (verified via api.github.com/repos/actions/checkout/git/matching-refs/tags/v4.)
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+
+      - name: Refuse any remote Supabase configuration
+        run: |
+          set -euo pipefail
+          for v in SUPABASE_ACCESS_TOKEN SUPABASE_DB_PASSWORD SUPABASE_PROJECT_ID SUPABASE_SERVICE_ROLE_KEY DATABASE_URL; do
+            if [ -n "${!v:-}" ]; then echo "::error::$v must not be set in this workflow"; exit 1; fi
+          done
+          if [ -e supabase/.temp/project-ref ] || [ -e supabase/.temp/pooler-url ]; then
+            echo "::error::supabase/.temp contains link state for a hosted project"; exit 1
+          fi
+          # The only database endpoint this job may use is the fixed local one.
+          if [ "$LOCAL_DB_URL" != "postgresql://postgres:postgres@127.0.0.1:54322/postgres" ]; then
+            echo "::error::LOCAL_DB_URL must be exactly the fixed 127.0.0.1:54322 local endpoint"; exit 1
+          fi
+
+      - name: Set up Node.js
+        # actions/setup-node v4.4.0 (verified via api.github.com/repos/actions/setup-node/git/matching-refs/tags/v4.)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+
+      - name: Install pinned Supabase CLI
+        run: |
+          set -euo pipefail
+          npm install --global "supabase@${SUPABASE_CLI_VERSION}"
+          # `supabase --version` prints only the bare version (e.g. 3.4.0) on stdout; any upgrade
+          # notice goes to stderr and is not captured here. Compare the whole string, not a substring.
+          actual="$(supabase --version)"
+          echo "supabase --version: '$actual'"
+          if [ "$actual" != "${SUPABASE_CLI_VERSION}" ]; then
+            echo "::error::expected Supabase CLI exactly ${SUPABASE_CLI_VERSION}, got '$actual'"; exit 1
+          fi
+
+      - name: Check the PostgreSQL client is available
+        run: |
+          set -euo pipefail
+          if ! command -v psql >/dev/null 2>&1; then
+            echo "::error::psql is not installed on this runner; add a PostgreSQL client install step"; exit 1
+          fi
+          psql --version
+
+      - name: Start local Supabase stack and apply migrations
+        # Fresh local volume: `supabase start` applies supabase/migrations in filename order.
+        run: supabase start
+
+      - name: Confirm the database is the local PostgreSQL 17.12 stack
+        run: |
+          set -euo pipefail
+          version="$(psql "$LOCAL_DB_URL" -v ON_ERROR_STOP=1 -Atc "select current_setting('server_version')")"
+          echo "server_version: $version"
+          case "$version" in
+            17.12*) ;;
+            *) echo "::error::expected PostgreSQL 17.12, got $version"; exit 1 ;;
+          esac
+
+      - name: Confirm every migration file was applied, in order
+        run: |
+          set -euo pipefail
+          exists="$(psql "$LOCAL_DB_URL" -v ON_ERROR_STOP=1 -Atc "select to_regclass('supabase_migrations.schema_migrations') is not null")"
+          if [ "$exists" != "t" ]; then
+            echo "::error::supabase_migrations.schema_migrations does not exist; the local stack did not record migration history"; exit 1
+          fi
+          expected="$(ls supabase/migrations/*.sql | xargs -n1 basename | sed -E 's/^([0-9]+)_.*/\1/' | sort)"
+          applied="$(psql "$LOCAL_DB_URL" -v ON_ERROR_STOP=1 -Atc "select version from supabase_migrations.schema_migrations order by version")"
+          echo "expected:"; echo "$expected"
+          echo "applied:"; echo "$applied"
+          if [ "$expected" != "$applied" ]; then
+            echo "::error::applied migration versions differ from the files in supabase/migrations"; exit 1
+          fi
+
+      - name: Run M001 security verification (supabase mode)
+        run: |
+          set -euo pipefail
+          PGOPTIONS="-c routely.verify_mode=supabase" \
+            psql "$LOCAL_DB_URL" -v ON_ERROR_STOP=1 \
+            -f supabase/tests/m001_foundation_verification.sql 2>&1 | tee verification.log
+
+          # Machine-readable results: the test prints "ROUTELY_CHECK|<id>|<PASS|SKIP>" for each check.
+          # Keep this list in sync with pg_temp.check_result calls in the SQL file.
+          required="mode_and_platform_roles function_exec_all_grantees neg_function_exec_public neg_function_exec_anon neg_function_exec_authenticated neg_function_exec_service_role neg_public_schema_acl neg_schema_owner rls_role_tests verification_complete"
+          results="$(grep -oE 'ROUTELY_CHECK\|[A-Za-z0-9_]+\|[A-Za-z]+' verification.log || true)"
+          echo "check results:"; echo "$results"
+
+          fail=0
+          if grep -E 'NOTICE:  (SKIPPED|FAILED)' verification.log; then
+            echo "::error::verification printed a SKIPPED or FAILED notice"; fail=1
+          fi
+          for id in $required; do
+            n="$(printf '%s\n' "$results" | grep -cx "ROUTELY_CHECK|${id}|PASS" || true)"
+            if [ "$n" != "1" ]; then
+              echo "::error::required check '$id' has $n PASS lines (expected exactly 1)"; fail=1
+            fi
+          done
+          # Any result that is not a PASS, or an id that is not in the required list, is a failure.
+          while IFS='|' read -r _ id status; do
+            [ -z "${id:-}" ] && continue
+            if [ "$status" != "PASS" ]; then echo "::error::check '$id' reported $status"; fail=1; fi
+            case " $required " in
+              *" $id "*) ;;
+              *) echo "::error::unexpected check id '$id' (update the required list)"; fail=1 ;;
+            esac
+          done <<< "$results"
+          if [ "$fail" -ne 0 ]; then exit 1; fi
+          echo "All required verification checks passed."
+
+      - name: Stop and remove the local stack
+        if: always()
+        run: supabase stop --no-backup || true

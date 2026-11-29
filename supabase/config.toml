@@ -1,0 +1,11 @@
+# Local Supabase development stack configuration (Supabase CLI v3.4.0).
+# Used only by the disposable local stack in CI (.github/workflows/database-security.yml)
+# and local development. It deliberately contains no project reference, no database password
+# and no remote URL: this repository is not linked to any hosted Supabase project.
+project_id = "routely-local"
+
+[db]
+# Local database port (CLI default).
+port = 54322
+# Matches the hosted project's PostgreSQL major version (17.x).
+major_version = 17
