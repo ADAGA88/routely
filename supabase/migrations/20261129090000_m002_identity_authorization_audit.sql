@@ -964,10 +964,10 @@ declare
   v_actor uuid := private.require_actor(true);
   v_fields text[] := array[]::text[];
 begin
-  if p_display_name is not null then v_fields := v_fields || 'display_name'; end if;
-  if p_given_name is not null then v_fields := v_fields || 'given_name'; end if;
-  if p_family_name is not null then v_fields := v_fields || 'family_name'; end if;
-  if p_preferred_locale is not null then v_fields := v_fields || 'preferred_locale'; end if;
+  if p_display_name is not null then v_fields := array_append(v_fields, 'display_name'); end if;
+  if p_given_name is not null then v_fields := array_append(v_fields, 'given_name'); end if;
+  if p_family_name is not null then v_fields := array_append(v_fields, 'family_name'); end if;
+  if p_preferred_locale is not null then v_fields := array_append(v_fields, 'preferred_locale'); end if;
   if cardinality(v_fields) = 0 then
     return;
   end if;
