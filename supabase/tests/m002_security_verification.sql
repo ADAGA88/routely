@@ -754,7 +754,14 @@ declare
 begin
   perform pg_temp.assert_fails('update audit.audit_logs set reason = reason', '23001', null, null, 'audit rows cannot be updated');
   perform pg_temp.assert_fails('delete from audit.audit_logs', '23001', null, null, 'audit rows cannot be deleted');
-  perform pg_temp.assert_fails('truncate audit.audit_logs', '23001', null, null, 'audit rows cannot be truncated');
+  perform pg_temp.assert(exists (select 1 from pg_trigger where tgrelid = 'audit.audit_logs'::regclass
+                               and tgname = 'audit_logs_reject_truncate' and not tgisinternal
+                               and (tgtype & 32) = 32 and tgenabled <> 'D'),
+    'the audit log has an enabled BEFORE TRUNCATE immutability trigger');
+  -- PostgreSQL rejects truncating a referenced table by itself before firing triggers (0A000).
+  -- Include the referencing export queue in the same TRUNCATE so the immutability trigger is exercised.
+  perform pg_temp.assert_fails('truncate audit.audit_logs, audit.audit_export_outbox', '23001', null, null,
+    'audit rows and their export queue cannot be truncated');
   perform pg_temp.assert_fails('truncate audit.audit_export_outbox', '23001', null, null, 'the export queue cannot be truncated');
   perform pg_temp.assert_fails('delete from audit.stream_cursors', '23001', null, null, 'the cursor cannot be deleted');
   perform pg_temp.assert_fails('update core.membership_authorization_events set reason = reason', '23001', null, null, 'membership events are append-only');
