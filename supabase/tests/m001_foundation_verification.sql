@@ -613,6 +613,10 @@ $$;
 select pg_temp.assert(
   pg_temp.schema_owner_violations(array['core','fleet','dispatch','finance','ops','audit','private']) is null,
   'all Routely schemas are owned by the migration owner');
+-- PostgreSQL 16+: CREATE SCHEMA ... AUTHORIZATION needs the creator to be able to SET ROLE to the target.
+-- The migration owner only holds the automatic ADMIN OPTION on the probe role it just created, so it
+-- grants itself a temporary SET membership (reverted below; the whole file is also rolled back).
+grant m001_probe_parent to current_user with set true;
 do $owner_neg$
 begin
   begin
@@ -632,6 +636,13 @@ begin
   drop schema m001_probe_schema;
 end
 $owner_neg$;
+revoke m001_probe_parent from current_user;
+select pg_temp.assert(
+  not exists (select 1 from pg_auth_members m
+              where m.roleid = 'm001_probe_parent'::regrole
+                and m.member = (select oid from pg_roles where rolname = current_user)
+                and m.set_option),
+  'temporary SET membership in m001_probe_parent was reverted');
 drop role m001_probe_login;
 drop role m001_probe_parent;
 
