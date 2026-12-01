@@ -593,7 +593,243 @@ begin
 end
 $lifecycle$;
 
--- 9. Account status.
+-- 9. Server-enforced phone verification for customer-facing role requests.
+do $verified_phone_requests$
+declare
+  v_res text;
+  v_rider_request uuid;
+  v_owner_request uuid;
+  v_membership uuid;
+  v_audit_cursor bigint;
+  v_audit_count bigint;
+  v_outbox_count bigint;
+  v_fn record;
+  v_role text;
+begin
+  perform pg_temp.mk_user('phone_rider', 'phone.rider@m002.test', '+2348010000101', true, true);
+  perform pg_temp.mk_user('phone_owner', 'phone.owner@m002.test', '+2348010000102', true, true);
+  perform pg_temp.mk_user('phone_unverified', 'phone.unverified@m002.test', '+2348010000103', true, false);
+  perform pg_temp.mk_user('phone_missing', 'phone.missing@m002.test', null, true, false);
+  perform pg_temp.mk_user('phone_blank', 'phone.blank@m002.test', '', true, false);
+  perform pg_temp.mk_user('phone_email_only', 'phone.email-only@m002.test', null, true, false);
+  perform pg_temp.mk_user('phone_metadata', 'phone.metadata@m002.test', '+2348010000104', true, false);
+  perform pg_temp.mk_user('phone_inactive', 'phone.inactive@m002.test', '+2348010000105', true, true);
+  perform pg_temp.mk_user('phone_duplicate', 'phone.duplicate@m002.test', '+2348010000106', true, true);
+  perform pg_temp.mk_user('phone_approved', 'phone.approved@m002.test', '+2348010000107', true, true);
+  perform pg_temp.mk_user('phone_history', 'phone.history@m002.test', '+2348010000108', true, true);
+  perform pg_temp.mk_user('phone_revoke', 'phone.revoke@m002.test', '+2348010000109', true, true);
+  perform pg_temp.mk_user('phone_audit_failure', 'phone.audit-failure@m002.test', '+2348010000110', true, true);
+
+  update auth.users
+     set raw_user_meta_data = jsonb_build_object('phone_verified', true)
+   where id = pg_temp.u('phone_metadata');
+  insert into core.roles (code, kind, display_name)
+  values ('merchant', 'customer_facing', 'Merchant');
+
+  select p.prosecdef, pg_catalog.pg_get_userbyid(p.proowner) as function_owner, p.proconfig
+    into v_fn
+    from pg_catalog.pg_proc p
+   where p.oid = 'public.request_role_membership(text)'::regprocedure;
+  perform pg_temp.assert(v_fn.function_owner = current_user, 'the request function keeps the migration-owner owner');
+  perform pg_temp.assert(v_fn.prosecdef, 'the request function remains SECURITY DEFINER');
+  perform pg_temp.assert(
+    exists (select 1 from unnest(coalesce(v_fn.proconfig, '{}'::text[])) c where c ~ '^search_path=(""|'''')?$'),
+    'the request function keeps an empty search_path');
+  perform pg_temp.assert(has_function_privilege('authenticated', 'public.request_role_membership(text)', 'EXECUTE'),
+    'authenticated can execute the request function');
+  perform pg_temp.assert(not exists (
+    select 1
+      from pg_catalog.pg_proc p,
+           lateral aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+     where p.oid = 'public.request_role_membership(text)'::regprocedure
+       and a.grantee = 0 and a.privilege_type = 'EXECUTE'),
+    'PUBLIC has no request-function EXECUTE privilege');
+  foreach v_role in array pg_temp.roles7() loop
+    if v_role <> 'authenticated' then
+      perform pg_temp.assert(not has_function_privilege(v_role, 'public.request_role_membership(text)', 'EXECUTE'),
+        v_role || ' cannot execute the request function');
+    end if;
+    perform pg_temp.assert(not has_table_privilege(v_role, 'auth.users', 'SELECT')
+                           and not has_column_privilege(v_role, 'auth.users', 'id', 'SELECT')
+                           and not has_column_privilege(v_role, 'auth.users', 'phone', 'SELECT')
+                           and not has_column_privilege(v_role, 'auth.users', 'phone_confirmed_at', 'SELECT'),
+      v_role || ' cannot read Auth phone data');
+  end loop;
+  perform pg_temp.assert(has_column_privilege(current_user, 'auth.users', 'id', 'SELECT')
+                         and has_column_privilege(current_user, 'auth.users', 'phone', 'SELECT')
+                         and has_column_privilege(current_user, 'auth.users', 'phone_confirmed_at', 'SELECT'),
+    'the function owner can read the required Auth identity and verification columns');
+  perform pg_temp.assert(to_regclass('auth.users') is not null
+                         and exists (select 1 from pg_catalog.pg_attribute
+                                      where attrelid = 'auth.users'::regclass and attname = 'id' and not attisdropped)
+                         and exists (select 1 from pg_catalog.pg_attribute
+                                      where attrelid = 'auth.users'::regclass and attname = 'phone' and not attisdropped)
+                         and exists (select 1 from pg_catalog.pg_attribute
+                                      where attrelid = 'auth.users'::regclass and attname = 'phone_confirmed_at' and not attisdropped),
+    'the expected Supabase Auth phone columns exist');
+  perform pg_temp.assert((select pg_catalog.format_type(p.prorettype, null) = 'uuid'
+                            from pg_catalog.pg_proc p
+                           where p.oid = 'public.request_role_membership(text)'::regprocedure),
+    'the request function still returns only the membership identifier');
+  perform pg_temp.assert(not exists (
+    select 1
+      from pg_catalog.pg_class c,
+           lateral aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
+     where c.oid = 'auth.users'::regclass
+       and a.grantee = 0 and a.privilege_type = 'SELECT'),
+    'PUBLIC has no direct Auth user read privilege');
+
+  v_res := pg_temp.call_as(pg_temp.u('phone_rider'), 'authenticated',
+    'public.request_role_membership(''rider'')');
+  perform pg_temp.expect_ok(v_res, 'a verified phone can request Rider membership');
+  v_rider_request := v_res::uuid;
+  v_res := pg_temp.call_as(pg_temp.u('phone_owner'), 'authenticated',
+    'public.request_role_membership(''motorcycle_owner'')');
+  perform pg_temp.expect_ok(v_res, 'a verified phone can request Motorcycle Owner membership');
+  v_owner_request := v_res::uuid;
+
+  perform pg_temp.expect(pg_temp.call_as(pg_temp.u('phone_unverified'), 'authenticated',
+    'public.request_role_membership(''rider'')'), 'PZ001', 'an unverified phone is rejected');
+  perform pg_temp.expect(pg_temp.call_as(pg_temp.u('phone_missing'), 'authenticated',
+    'public.request_role_membership(''rider'')'), 'PZ001', 'a missing phone is rejected');
+  perform pg_temp.expect(pg_temp.call_as(pg_temp.u('phone_blank'), 'authenticated',
+    'public.request_role_membership(''rider'')'), 'PZ001', 'a blank phone is rejected');
+  perform pg_temp.expect(pg_temp.call_as(pg_temp.u('phone_email_only'), 'authenticated',
+    'public.request_role_membership(''motorcycle_owner'')'), 'PZ001',
+    'confirmed email alone does not satisfy phone verification');
+  perform pg_temp.expect(pg_temp.call_as(pg_temp.u('phone_metadata'), 'authenticated',
+    'public.request_role_membership(''rider'')'), 'PZ001',
+    'user metadata cannot imitate phone verification');
+  perform pg_temp.expect(pg_temp.call_as(null, 'authenticated',
+    'public.request_role_membership(''rider'')'), '28000', 'a missing authenticated identity is rejected');
+
+  perform pg_temp.expect_ok(pg_temp.call_as(pg_temp.u('a'), 'authenticated',
+    format('public.staff_set_account_status(%L, %L, %L)', pg_temp.u('phone_inactive'), 'suspended', 'test inactive request')),
+    'the inactive-account fixture is suspended');
+  perform pg_temp.expect(pg_temp.call_as(pg_temp.u('phone_inactive'), 'authenticated',
+    'public.request_role_membership(''rider'')'), '42501', 'an inactive profile cannot request membership');
+  perform pg_temp.expect(pg_temp.call_as(pg_temp.u('phone_rider'), 'authenticated',
+    'public.request_role_membership(''merchant'')'), '22023',
+    'unsupported customer-facing roles cannot be requested');
+
+  v_res := pg_temp.call_as(pg_temp.u('phone_duplicate'), 'authenticated',
+    'public.request_role_membership(''rider'')');
+  perform pg_temp.expect_ok(v_res, 'the first pending Rider request succeeds');
+  perform pg_temp.expect(pg_temp.call_as(pg_temp.u('phone_duplicate'), 'authenticated',
+    'public.request_role_membership(''rider'')'), '23505', 'a duplicate pending request is rejected');
+  perform pg_temp.assert((select count(*) from core.user_role_memberships m
+                           join core.roles r on r.id = m.role_id
+                          where m.profile_id = pg_temp.u('phone_duplicate') and r.code = 'rider') = 1,
+    'a duplicate call creates no second pending row');
+
+  v_res := pg_temp.call_as(pg_temp.u('phone_approved'), 'authenticated',
+    'public.request_role_membership(''motorcycle_owner'')');
+  perform pg_temp.expect_ok(v_res, 'the initial Owner request succeeds');
+  v_membership := v_res::uuid;
+  perform pg_temp.expect_ok(pg_temp.call_as(pg_temp.u('a'), 'authenticated',
+    format('public.staff_decide_role_membership(%L, %L, %L)', v_membership, 'approve', 'test approval')),
+    'the Owner request is approved by staff');
+  perform pg_temp.expect(pg_temp.call_as(pg_temp.u('phone_approved'), 'authenticated',
+    'public.request_role_membership(''motorcycle_owner'')'), '23505',
+    'an existing approved membership cannot create another request');
+  perform pg_temp.assert(pg_temp.hr('phone_approved', 'motorcycle_owner')
+                         and (select count(*) from core.user_role_memberships
+                               where profile_id = pg_temp.u('phone_approved') and role_id =
+                                 (select id from core.roles where code = 'motorcycle_owner')) = 1,
+    'the approved membership remains the sole live row');
+
+  v_res := pg_temp.call_as(pg_temp.u('phone_history'), 'authenticated',
+    'public.request_role_membership(''rider'')');
+  v_membership := v_res::uuid;
+  perform pg_temp.expect_ok(pg_temp.call_as(pg_temp.u('a'), 'authenticated',
+    format('public.staff_decide_role_membership(%L, %L, %L)', v_membership, 'reject', 'test rejection')),
+    'the request is rejected');
+  perform pg_temp.assert(not pg_temp.hr('phone_history', 'rider')
+                         and exists (select 1 from core.user_role_memberships
+                                      where id = v_membership and status = 'rejected'),
+    'rejected history remains and grants no access');
+  perform pg_temp.expect_ok(pg_temp.call_as(pg_temp.u('phone_history'), 'authenticated',
+    'public.request_role_membership(''rider'')'), 'a fresh request after rejection remains possible');
+  perform pg_temp.assert((select count(*) from core.user_role_memberships m
+                           join core.roles r on r.id = m.role_id
+                          where m.profile_id = pg_temp.u('phone_history') and r.code = 'rider') = 2,
+    'the rejected row remains alongside the new request');
+
+  v_res := pg_temp.call_as(pg_temp.u('phone_revoke'), 'authenticated',
+    'public.request_role_membership(''motorcycle_owner'')');
+  v_membership := v_res::uuid;
+  perform pg_temp.expect_ok(pg_temp.call_as(pg_temp.u('a'), 'authenticated',
+    format('public.staff_decide_role_membership(%L, %L, %L)', v_membership, 'approve', 'test approval')),
+    'the request is approved before revocation');
+  perform pg_temp.expect_ok(pg_temp.call_as(pg_temp.u('a'), 'authenticated',
+    format('public.staff_restrict_role_membership(%L, %L, %L)', v_membership, 'revoke', 'test revocation')),
+    'the approved membership is revoked');
+  perform pg_temp.assert(not pg_temp.hr('phone_revoke', 'motorcycle_owner')
+                         and exists (select 1 from core.user_role_memberships where id = v_membership and status = 'revoked'),
+    'revoked history remains and grants no access');
+  perform pg_temp.expect_ok(pg_temp.call_as(pg_temp.u('phone_revoke'), 'authenticated',
+    'public.request_role_membership(''motorcycle_owner'')'), 'a fresh request after revocation remains possible');
+  perform pg_temp.assert((select count(*) from core.user_role_memberships m
+                           join core.roles r on r.id = m.role_id
+                          where m.profile_id = pg_temp.u('phone_revoke') and r.code = 'motorcycle_owner') = 2,
+    'the revoked row remains alongside the new request');
+
+  perform pg_temp.assert(exists (select 1 from core.membership_authorization_events
+                                  where user_role_membership_id = v_rider_request
+                                    and event_type = 'requested' and actor_id = pg_temp.u('phone_rider')
+                                    and actor_kind = 'user'),
+    'a successful request writes an accurately attributed membership event');
+  perform pg_temp.assert(exists (select 1 from audit.audit_logs
+                                  where action = 'role_membership.requested'
+                                    and resource_id = v_rider_request
+                                    and actor_id = pg_temp.u('phone_rider')
+                                    and actor_kind = 'user'
+                                    and after_state = jsonb_build_object('role', 'rider', 'status', 'pending')),
+    'a successful request writes a minimal, accurate audit record');
+  perform pg_temp.assert(not exists (select 1 from audit.audit_logs
+                                      where resource_id in (v_rider_request, v_owner_request)
+                                        and coalesce(before_state::text, '') || coalesce(after_state::text, '') || coalesce(reason, '')
+                                            like any (array['%phone.rider@m002.test%', '%+2348010000101%',
+                                                           '%phone.owner@m002.test%', '%+2348010000102%'])),
+    'request audit records contain no phone or email values');
+
+  select last_seq into v_audit_cursor from audit.stream_cursors where stream = 'security';
+  select count(*) into v_audit_count from audit.audit_logs;
+  select count(*) into v_outbox_count from audit.audit_export_outbox;
+  create function private.m002_fail_role_request_audit() returns trigger
+    language plpgsql set search_path = '' as $fail$
+  begin
+    raise exception 'simulated request audit failure' using errcode = 'P0001';
+  end;
+  $fail$;
+  create trigger m002_fail_role_request_audit
+    before insert on audit.audit_logs
+    for each row
+    when (new.action = 'role_membership.requested')
+    execute function private.m002_fail_role_request_audit();
+  v_res := pg_temp.call_as(pg_temp.u('phone_audit_failure'), 'authenticated',
+    'public.request_role_membership(''rider'')');
+  perform pg_temp.expect(v_res, 'P0001', 'a failed request audit aborts the membership request');
+  drop trigger m002_fail_role_request_audit on audit.audit_logs;
+  drop function private.m002_fail_role_request_audit();
+  perform pg_temp.assert(not exists (select 1 from core.user_role_memberships m
+                                      join core.roles r on r.id = m.role_id
+                                     where m.profile_id = pg_temp.u('phone_audit_failure') and r.code = 'rider')
+                         and not exists (select 1 from core.membership_authorization_events e
+                                          join core.user_role_memberships m on m.id = e.user_role_membership_id
+                                          join core.roles r on r.id = m.role_id
+                                         where m.profile_id = pg_temp.u('phone_audit_failure') and r.code = 'rider'),
+    'membership and event writes roll back when request audit fails');
+  perform pg_temp.assert((select last_seq from audit.stream_cursors where stream = 'security') = v_audit_cursor,
+    'the audit cursor rolls back when request audit fails');
+  perform pg_temp.assert((select count(*) from audit.audit_logs) = v_audit_count
+                         and (select count(*) from audit.audit_export_outbox) = v_outbox_count,
+    'audit log and export outbox writes roll back when request audit fails');
+  perform pg_temp.check_result('m002_verified_phone_role_requests', 'PASS');
+end
+$verified_phone_requests$;
+
+-- 10. Account status.
 do $status$
 declare
   v_x text := 'x';
@@ -625,7 +861,7 @@ begin
 end
 $status$;
 
--- 10. Internal staff authorization.
+-- 11. Internal staff authorization.
 do $staff$
 declare
   v_res text;
@@ -743,7 +979,7 @@ begin
 end
 $staff$;
 
--- 11. Audit integrity.
+-- 12. Audit integrity.
 do $audit$
 declare
   v_before bigint;
@@ -801,7 +1037,7 @@ begin
 end
 $audit$;
 
--- 12. Auth user deletion.
+-- 13. Auth user deletion.
 do $deletion$
 begin
   perform pg_temp.assert_fails(format('delete from auth.users where id = %L', pg_temp.u('x')), '23503', 'profiles_auth_user_fkey', null,
@@ -818,7 +1054,7 @@ begin
 end
 $deletion$;
 
--- 13. Reference reads.
+-- 14. Reference reads.
 do $reference$
 begin
   perform pg_temp.assert((pg_temp.call_as(pg_temp.u('x'), 'authenticated', '(select count(*) from public.get_reference_delivery_statuses())')::bigint)
@@ -835,7 +1071,7 @@ begin
 end
 $reference$;
 
--- 14. Default privileges: new objects in core and audit grant nothing to any non-owner role.
+-- 15. Default privileges: new objects in core and audit grant nothing to any non-owner role.
 do $defaults$
 declare
   s text;
@@ -859,7 +1095,7 @@ begin
 end
 $defaults$;
 
--- 15. RLS and role isolation on every M002 table, for every client and worker role.
+-- 16. RLS and role isolation on every M002 table, for every client and worker role.
 insert into audit.retention_classes (code, description) values ('m002_probe', 'fixture row for RLS verification');
 
 do $rls_a$

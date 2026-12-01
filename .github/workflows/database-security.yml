@@ -147,7 +147,7 @@ jobs:
             -f supabase/tests/m002_security_verification.sql 2>&1 | tee verification-m002.log
 
           # Keep this list in sync with pg_temp.check_result calls in m002_security_verification.sql.
-          required="m002_mode_supabase m002_objects_rls m002_function_exec_all_grantees m002_function_definer_inventory m002_neg_function_exec_detected m002_neg_search_path_detected m002_signup_profile m002_contacts m002_bootstrap m002_cross_account m002_role_selection m002_role_lifecycle m002_account_status m002_staff_authorization m002_audit_integrity m002_auth_deletion m002_reference_access m002_default_privileges m002_rls_role_tests m002_verification_complete"
+          required="m002_mode_supabase m002_objects_rls m002_function_exec_all_grantees m002_function_definer_inventory m002_neg_function_exec_detected m002_neg_search_path_detected m002_signup_profile m002_contacts m002_bootstrap m002_cross_account m002_role_selection m002_role_lifecycle m002_verified_phone_role_requests m002_account_status m002_staff_authorization m002_audit_integrity m002_auth_deletion m002_reference_access m002_default_privileges m002_rls_role_tests m002_verification_complete"
           results="$(grep -oE 'ROUTELY_CHECK\|[A-Za-z0-9_]+\|[A-Za-z]+' verification-m002.log || true)"
           echo "check results:"; echo "$results"
 
